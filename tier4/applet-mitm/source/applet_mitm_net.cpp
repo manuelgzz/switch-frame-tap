@@ -193,6 +193,10 @@ namespace ams::mitm::applet {
                     char s[20];
                     IpString(ip, s, sizeof(s));
                     LogLine("net: %s%s", ip ? "online at " : "offline", ip ? s : "");
+                    /* A connection belongs to the old interface/address. Do not
+                     * retain its viewer or partial control message across a link change. */
+                    NetDropClient("network address changed");
+                    have = 0;
                     /* a new address (or a wake from sleep): new sockets */
                     if (ls >= 0) { bsdClose(ls); ls = -1; }
                     if (us >= 0) { bsdClose(us); us = -1; }
