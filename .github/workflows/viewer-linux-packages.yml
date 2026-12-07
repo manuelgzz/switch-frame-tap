@@ -16,6 +16,7 @@ on:
         required: false
   push:
     tags: ['v*']
+    branches: ['development/bazzite-stability']
 
 # the containers' sh is dash; the steps use bash's ${v//...}
 defaults:
@@ -79,6 +80,7 @@ jobs:
           path: dist/switch-frame-tap-*-linux-x86_64.AppImage
 
   flatpak:
+    if: github.ref != 'refs/heads/development/bazzite-stability'
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
