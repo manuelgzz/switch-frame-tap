@@ -1267,7 +1267,15 @@ static int read_exact(uint8_t *dst, size_t n, int ms)
             FD_SET(g_sock, &rs);
             struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
             const int r = select((int)g_sock + 1, &rs, NULL, NULL, &tv);
-            if (r == 0) return (done > 0) ? -2 : 0;
+            if (r == 0) {
+                /* TCP is a byte stream: abandoning a partial header or payload
+                 * loses framing. Reopen the session instead of interpreting
+                 * the remaining bytes as a new packet. */
+                if (done == 0) return 0;
+                fprintf(stderr, "\nnetwork: partial packet timed out - reconnecting\n");
+                if (g_app) g_lost = 1; else g_quit = 1;
+                return -3;
+            }
             if (r < 0) { if (g_app) g_lost = 1; else g_quit = 1; return -3; }
             const int got = (int)recv(g_sock, (char *)dst + done, (int)((n - done) > 0x40000 ? 0x40000 : (n - done)), 0);
             if (got <= 0) {
