@@ -180,20 +180,25 @@ namespace {
         return g_sftap_open;
     }
 
+    bool SftapCheckResult(Result rc) {
+        if (R_SUCCEEDED(rc)) { return true; }
+        if (g_sftap_open) { serviceClose(&g_sftap); g_sftap_open = false; }
+        return false;
+    }
+
     bool SftapStatus(StreamStatus *st) {
         if (!SftapConnect()) { return false; }
-        if (R_FAILED(serviceDispatchOut(&g_sftap, 0, *st))) { serviceClose(&g_sftap); g_sftap_open = false; return false; }
-        return true;
+        return SftapCheckResult(serviceDispatchOut(&g_sftap, 0, *st));
     }
 
     bool SftapSetEnabled(bool on) {
         if (!SftapConnect()) { return false; }
         const u8 v = on ? 1 : 0;
-        return R_SUCCEEDED(serviceDispatchIn(&g_sftap, 1, v));
+        return SftapCheckResult(serviceDispatchIn(&g_sftap, 1, v));
     }
 
     void SftapReload() {
-        if (SftapConnect()) { serviceDispatch(&g_sftap, 2); }
+        if (SftapConnect()) { SftapCheckResult(serviceDispatch(&g_sftap, 2)); }
     }
 
     /* ---- settings (config.ini) ------------------------------------------ */
@@ -705,7 +710,7 @@ namespace {
                         set.volume = static_cast<unsigned>(std::clamp(static_cast<int>(set.volume) + (d > 0 ? 5 : -5), 0, 100));
                         if (!SaveSettings(set)) { set.volume = previous; Toast("Could not write config.ini"); return; }
                         bool applied = false;
-                        if (SftapConnect()) { const u32 v = set.volume; applied = R_SUCCEEDED(serviceDispatchIn(&g_sftap, 5, v)); }
+                        if (SftapConnect()) { const u32 v = set.volume; applied = SftapCheckResult(serviceDispatchIn(&g_sftap, 5, v)); }
                         Toast(applied ? "Stream volume applied" : "Saved - used from the next stream");
                     }, "How loud the game's sound is in the viewer, in steps of 5%. The console's own speakers are unchanged."));
                 p.rows.push_back(Toggle("Game audio", [this] { return set.audio; }, [this](int) { set.audio = !set.audio; Saved(); },
