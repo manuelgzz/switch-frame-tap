@@ -73,7 +73,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/appimagetool"
           APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL="$RUNNER_TEMP/appimagetool" bash tools/raw-recv/build-appimage.sh "${{ steps.v.outputs.version }}"
           # it starts and finds what it needs (no display here: --check prints and exits)
-          APPIMAGE_EXTRACT_AND_RUN=1 timeout 60 "dist/switch-frame-tap-${{ steps.v.outputs.version }}-linux-x86_64.AppImage" --check || true
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 60 "dist/switch-frame-tap-${{ steps.v.outputs.version }}-linux-x86_64.AppImage" --check
       - uses: actions/upload-artifact@v4
         with:
           name: viewer-linux-appimage
