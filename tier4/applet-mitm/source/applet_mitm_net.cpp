@@ -65,7 +65,14 @@ namespace ams::mitm::applet {
 
         /* all of len, or false (the client is gone) */
         bool SendAll(int s, const u8 *p, size_t len) {
+            const u64 start = armTicksToNs(armGetSystemTick());
             while (len > 0) {
+                // Even if TCP keeps making tiny progress, do not hold an
+                // encoder buffer indefinitely. Never discard part of a packet
+                // and keep the stream alive: the caller tears down the peer.
+                if (armTicksToNs(armGetSystemTick()) - start >= UINT64_C(4000000000)) {
+                    return false;
+                }
                 const size_t chunk = len > 0x40000 ? 0x40000 : len;
                 const ssize_t n = bsdSend(s, p, chunk, 0);
                 if (n <= 0) { return false; }
@@ -253,6 +260,13 @@ namespace ams::mitm::applet {
                     continue;
                 }
                 have = 0;
+                // The previous encoder session may still be unwinding after
+                // a failed header/body send. Do not hand its remaining bytes
+                // to a new socket, even if the OS reuses the descriptor.
+                if (g_tx_net.load(std::memory_order_relaxed)) {
+                    os::SleepThread(TimeSpan::FromMilliSeconds(100));
+                    continue;
+                }
                 if (us >= 0 && tick % 4 == 0) { Beacon(us, ip, mask); }
                 pollfd pf = { ls, POLLIN, 0 };
                 const int pr = bsdPoll(&pf, 1, 250);
@@ -269,6 +283,7 @@ namespace ams::mitm::applet {
                 }
                 const int one = 1, sndbuf = static_cast<int>(TcpTxMax);
                 bsdSetSockOpt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                bsdSetSockOpt(c, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
                 bsdSetSockOpt(c, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
                 /* v0.7.22 (#80): a viewer that vanished without closing (a
                  * phone that slept or left the Wi-Fi) blocked the send for as
@@ -293,7 +308,10 @@ namespace ams::mitm::applet {
                 ViewerLockSize(false);                                    /* v0.7.18: a new viewer records only once it says so */
                 g_viewer_key_request.store(true, std::memory_order_relaxed);
                 LogLine("net: auto keyframe for new viewer");
-                g_client = c;
+                {
+                    std::scoped_lock lk(g_tx_lock);
+                    g_client = c;
+                }
             }
         }
 
@@ -316,13 +334,12 @@ namespace ams::mitm::applet {
     u32 NetIp() { return g_ip.load(); }
 
     bool NetSendBuffer(const void *buf, size_t len) {
+        /* The socket must not be closed/reused while a synchronous send is
+         * in progress, or an async payload posted between header writes. */
+        std::scoped_lock lk(g_tx_lock);
+        while (g_tx_busy) { g_tx_cv.Wait(g_tx_lock); }
         const int s = g_client.load();
         if (s < 0) { return false; }
-        /* never interleave with a payload the sender is still writing */
-        {
-            std::scoped_lock lk(g_tx_lock);
-            while (g_tx_busy) { g_tx_cv.Wait(g_tx_lock); }
-        }
         const u64 t0 = armTicksToNs(armGetSystemTick());
         const bool ok = SendAll(s, static_cast<const u8 *>(buf), len);
         s_busy_ns += armTicksToNs(armGetSystemTick()) - t0;
@@ -331,9 +348,9 @@ namespace ams::mitm::applet {
     }
 
     bool NetPostAsync(const void *buf, size_t len) {
-        if (g_client.load() < 0) { return false; }
         std::scoped_lock lk(g_tx_lock);
         while (g_tx_busy) { g_tx_cv.Wait(g_tx_lock); }
+        if (g_client.load() < 0) { return false; }
         g_tx_buf = static_cast<const u8 *>(buf);
         g_tx_len = len;
         g_tx_busy = true;
@@ -350,10 +367,8 @@ namespace ams::mitm::applet {
     }
 
     void NetDropClient(const char *why) {
-        {
-            std::scoped_lock lk(g_tx_lock);
-            while (g_tx_busy) { g_tx_cv.Wait(g_tx_lock); }
-        }
+        std::scoped_lock lk(g_tx_lock);
+        while (g_tx_busy) { g_tx_cv.Wait(g_tx_lock); }
         const int s = g_client.exchange(-1);
         if (s >= 0) {
             bsdClose(s);
@@ -364,7 +379,7 @@ namespace ams::mitm::applet {
 
     u32 NetBusyPercent() {
         const u64 now = armTicksToNs(armGetSystemTick()), busy = s_busy_ns.load();
-        const u64 dt = now - s_busy_t0, db = busy - s_busy_seen;
+        const u64 dt = s_busy_t0 ? now - s_busy_t0 : 0, db = busy - s_busy_seen;
         s_busy_t0 = now;
         s_busy_seen = busy;
         return dt ? static_cast<u32>(db * 100 / dt > 100 ? 100 : db * 100 / dt) : 0;

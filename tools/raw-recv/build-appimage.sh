@@ -34,6 +34,17 @@ cp -r "$REPO/dist/build-linux-portable/switch-frame-tap-$VER-linux/licenses/." "
 cat > "$APP/AppRun" <<'SH'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
+# Optional profile for AMD handhelds. Keep explicit environment overrides.
+if [ "${1:-}" = "--bazzite" ]; then
+    shift
+    export SFT_PREFER_VAAPI="${SFT_PREFER_VAAPI:-1}"
+    export SFT_FULLSCREEN="${SFT_FULLSCREEN:-1}"
+    export SDL_VIDEO_X11_FORCE_EGL="${SDL_VIDEO_X11_FORCE_EGL:-1}"
+    case "${1:-}" in
+        --check|--doctor|--app) ;;
+        *) set -- --app "$@" ;;
+    esac
+fi
 [ $# -eq 0 ] && set -- --app
 exec "$HERE/usr/bin/switch-frame-tap-viewer" "$@"
 SH

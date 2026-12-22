@@ -28,6 +28,7 @@
  *   u32         fence_thresholds[n]  (out)                              (4)
  * request = _NV_IOWR(0, 0x01, sizeof) -> 0xC0??0001 with ?? = total size.
  */
+#include "applet_mitm_rate.hpp"
 #include "applet_mitm_nv.hpp"
 #include "slot_candidates.hpp"
 #include "applet_mitm_sm.hpp"
@@ -8626,6 +8627,8 @@ namespace ams::mitm::applet {
             u32 ab_np = 0, ab_ni = 0, ab_frames = 0, ab_window = 0;
             /* v0.7: the network rate control's state, and what it did per window */
             u32 rc_frames = 0, rc_busy_sum = 0, rc_busy_n = 0;
+            sft::rate::Controller rate_control;
+            if (g_tx_net) { static_cast<void>(NetBusyPercent()); } // new sampling window
             u8 rc_qp_min = 51, rc_qp_max = 0;
             const bool ab = live && g_nvab_armed && gop != 0;
             if (ab) { LogLine("   nvab: bitrate experiment - P-frame variants A/B/C/D, 600 frames each, repeating"); }
@@ -8997,10 +9000,7 @@ namespace ams::mitm::applet {
                 if (g_tx_net && ++rc_frames >= 12) {
                     rc_frames = 0;
                     const u32 busy = NetBusyPercent();
-                    u8 nq = cur_qp;
-                    if (busy > 97 && nq < 44) { nq = static_cast<u8>(nq + 3 > 44 ? 44 : nq + 3); }
-                    else if (busy > 85 && nq < 44) { nq = static_cast<u8>(nq + 1); }
-                    else if (busy < 55 && nq > qp) { nq = static_cast<u8>(nq - 1); }
+                    const u8 nq = static_cast<u8>(rate_control.Update(cur_qp, qp, busy));
                     rc_busy_sum += busy; ++rc_busy_n;
                     if (nq < rc_qp_min) { rc_qp_min = nq; }
                     if (nq > rc_qp_max) { rc_qp_max = nq; }

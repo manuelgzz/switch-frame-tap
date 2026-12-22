@@ -7,7 +7,7 @@ name: PC-side checks
 # needs devkitPro and an Atmosphère tree and is built by tools/make_release.sh.
 on:
   push:
-    branches: [master]
+    branches: [master, 'development/remote-play-optimization']
     tags: ['v*']
   pull_request:
   workflow_dispatch:

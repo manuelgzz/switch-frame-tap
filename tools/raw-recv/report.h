@@ -47,7 +47,7 @@ static void report_send_pending(void)
     if (!SDL_AtomicCAS(&g_want_report, 1, 0)) return;
     static const unsigned char msg[4] = { 'S', 'F', 'T', 'G' };
     SDL_LockMutex(g_tx_m);
-    if (g_sock != SOCK_BAD) { send(g_sock, (const char *)msg, sizeof(msg), 0); }
+    if (g_sock != SOCK_BAD) { net_send_all(msg, sizeof(msg)); }
     else if (g_usb) {
         /* as key_send_pending: the console takes it only while a buffer of
          * its own waits - again 150 ms on, for up to ~2 s */

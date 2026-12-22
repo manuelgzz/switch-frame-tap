@@ -1,0 +1,117 @@
+name: Remote play comparison
+# Only this fork's work branch; no tags, releases or upstream pushes.
+on:
+  push:
+    branches: ['development/remote-play-optimization']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  appimage:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: original-11501c8
+            ref: 11501c847e58c86b729b37c6e7f7c3be77898d5a
+          - label: inherited-659dee2
+            ref: 659dee2f6d124a1369f7ae52af838c0c2b6a1636
+          - label: optimized
+            ref: ${{ github.sha }}
+    # glibc 2.35, as the portable tarball: the AppImage runs on Ubuntu 22.04 and newer
+    container: ubuntu:22.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git ca-certificates curl xz-utils file python3 build-essential pkg-config nasm \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libxxf86vm-dev libxkbcommon-dev libwayland-dev wayland-protocols libegl1-mesa-dev \
+            libgles2-mesa-dev libdecor-0-dev libdrm-dev libgbm-dev libpulse-dev libasound2-dev \
+            libusb-1.0-0-dev libudev-dev
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Identify source
+        run: git rev-parse HEAD | tee source-sha.txt
+      - name: Libraries' sources
+        run: |
+          mkdir -p ref
+          get() { curl -fsSL -o "ref/$1" "$2"; echo "$3  ref/$1" | sha256sum -c -; }
+          get ffmpeg-8.1.tar.xz https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz b072aed6871998cce9b36e7774033105ca29e33632be5b6347f3206898e0756a
+          get SDL2-2.32.10.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz 5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
+          get nv-codec-headers-n13.0.19.0.tar.gz https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n13.0.19.0.tar.gz 86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116
+          get libva-2.24.1.tar.gz https://github.com/intel/libva/archive/refs/tags/2.24.1.tar.gz 0b4a3649ee8d683b9cce2ef094df4fb039d276c0cef7e49337c43d3b297b9f42
+      - name: Portable viewer
+        run: JOBS=4 bash tools/raw-recv/build-linux-portable.sh "0.7.26"
+      - name: AppImage
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL="$RUNNER_TEMP/appimagetool" bash tools/raw-recv/build-appimage.sh "0.7.26"
+          # it starts and finds what it needs (no display here: --check prints and exits)
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 60 "dist/switch-frame-tap-0.7.26-linux-x86_64.AppImage" --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-${{ matrix.label }}
+          path: |
+            dist/switch-frame-tap-*-linux-x86_64.AppImage
+            source-sha.txt
+          if-no-files-found: error
+
+
+  switch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: original-11501c8
+            ref: 11501c847e58c86b729b37c6e7f7c3be77898d5a
+          - label: inherited-659dee2
+            ref: 659dee2f6d124a1369f7ae52af838c0c2b6a1636
+          - label: optimized
+            ref: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Identify source
+        run: git rev-parse HEAD | tee source-sha.txt
+      - name: Build prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q rsync zip unzip
+          git clone --recursive --branch 1.12.2 https://github.com/Atmosphere-NX/Atmosphere.git ref/Atmosphere
+          git -C ref/Atmosphere rev-parse HEAD | tee atmosphere-sha.txt
+          git clone https://github.com/WerWolv/libtesla.git ref/libtesla
+          git -C ref/libtesla checkout f766e9b607a05e9756843cbd62b3bfb98be1646c
+          docker pull devkitpro/devkita64:latest
+          docker image inspect devkitpro/devkita64:latest --format '{{index .RepoDigests 0}}' | tee devkitpro-image.txt
+      - name: Build Switch NRO, overlay, sysmodule and donor
+        run: |
+          # Run the original release packager, stopping after the Switch zip.
+          # This avoids building its unrelated Linux and Windows viewers.
+          sed '/^# the Linux viewer /,$d' tools/make_release.sh > tools/make_switch_comparison.sh
+          MAKEFLAGS=-j4 bash tools/make_switch_comparison.sh 0.7.26
+          unzip -t dist/switch-frame-tap-0.7.26-switch.zip
+          unzip -l dist/switch-frame-tap-0.7.26-switch.zip | grep -F 'switch/switch-frame-tap/switch-frame-tap.nro'
+          unzip -l dist/switch-frame-tap-0.7.26-switch.zip | grep -F 'atmosphere/contents/0100000000000C20/exefs.nsp'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: switch-${{ matrix.label }}
+          path: |
+            dist/switch-frame-tap-0.7.26-switch.zip
+            source-sha.txt
+            atmosphere-sha.txt
+            devkitpro-image.txt
+          if-no-files-found: error

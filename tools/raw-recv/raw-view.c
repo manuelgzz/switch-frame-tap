@@ -575,12 +575,29 @@ static int g_hwdec = 1;
  * so the sound cannot drift behind the picture. M mutes. */
 static SDL_AudioDeviceID g_adev = 0;
 static int g_a_paused = 1, g_mute = 0;
+static SDL_mutex *g_a_lock = NULL;
+static Uint32 g_a_cushion_ms = 40;
+static Uint64 g_a_last_dry = 0;
+static void audio_reset(void)
+{
+    SDL_LockMutex(g_a_lock);
+    if (g_adev) {
+        SDL_PauseAudioDevice(g_adev, 1);
+        SDL_ClearQueuedAudio(g_adev);
+    }
+    g_a_paused = 1;
+    g_a_cushion_ms = 40;
+    g_a_last_dry = 0;
+    SDL_UnlockMutex(g_a_lock);
+}
 static SDL_atomic_t g_volume = { 100 };   /* playback only; UI writes, reader thread reads */
 static volatile long g_a_bytes = 0, g_a_resyncs = 0, g_a_underruns = 0;
 
 static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t ch)
 {
-    if (!g_adev || g_mute || rate != 48000 || ch != 2 || n % 4 != 0) return;
+    if (rate != 48000 || ch != 2 || n % 4 != 0) return;
+    SDL_LockMutex(g_a_lock);
+    if (!g_adev || g_mute) { SDL_UnlockMutex(g_a_lock); return; }
     const int volume = SDL_AtomicGet(&g_volume);
     const Uint32 bps = 48000 * 4;
     /* v0.7.24 (#95): the cushion grows when the sound keeps running dry - a
@@ -589,30 +606,33 @@ static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t c
      * burst went over 120 ms and was thrown away. Each run-dry adds 20 ms (up
      * to 160), a minute without one takes 10 back; "too far behind" moves
      * with it. Steady sound keeps the 40 ms it had. */
-    static Uint32 cushion_ms = 40;
-    static Uint64 last_dry = 0;
+
     const Uint64 now_ms = SDL_GetTicks64();
-    if (cushion_ms > 40 && now_ms - last_dry > 60000) {
-        cushion_ms -= 10;
-        last_dry = now_ms;
-        fprintf(stderr, "\naudio: cushion %u ms (a minute without running dry)\n", (unsigned)cushion_ms);
+    if (g_a_cushion_ms > 40 && now_ms - g_a_last_dry > 60000) {
+        g_a_cushion_ms -= 10;
+        g_a_last_dry = now_ms;
+        fprintf(stderr, "\naudio: cushion %u ms (a minute without running dry)\n", (unsigned)g_a_cushion_ms);
     }
     Uint32 q = SDL_GetQueuedAudioSize(g_adev);
     if (!g_a_paused && q == 0) {               /* ran dry: build the cushion again */
         SDL_PauseAudioDevice(g_adev, 1);
         g_a_paused = 1;
         g_a_underruns++;
-        if (cushion_ms < 160 && now_ms - last_dry < 30000) {
-            cushion_ms += 20;
-            fprintf(stderr, "\naudio: cushion %u ms (the sound ran dry twice in 30 s)\n", (unsigned)cushion_ms);
+        if (g_a_cushion_ms < 160 && g_a_last_dry && now_ms - g_a_last_dry < 30000) {
+            g_a_cushion_ms = SDL_min(g_a_cushion_ms + 20, 160u);
+            fprintf(stderr, "\naudio: cushion %u ms (the sound ran dry twice in 30 s)\n", (unsigned)g_a_cushion_ms);
         }
-        last_dry = now_ms;
+        g_a_last_dry = now_ms;
     }
-    if (q > bps * (cushion_ms + 80) / 1000) {  /* too far behind the picture: start over */
+    if (q + n > bps * (g_a_cushion_ms + 80) / 1000) {  /* too far behind the picture: start over */
+        SDL_PauseAudioDevice(g_adev, 1);
+        g_a_paused = 1;
         SDL_ClearQueuedAudio(g_adev);
         q = 0;
         g_a_resyncs++;
     }
+    const Uint32 max_bytes = bps * (g_a_cushion_ms + 80) / 1000;
+    if (n > max_bytes) { d += n - max_bytes; n = max_bytes; }
     if (volume == 100) {
         SDL_QueueAudio(g_adev, d, n);
     } else {
@@ -627,10 +647,11 @@ static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t c
         }
     }
     g_a_bytes += n;
-    if (g_a_paused && q + n >= bps * cushion_ms / 1000) {
+    if (g_a_paused && q + n >= bps * g_a_cushion_ms / 1000) {
         SDL_PauseAudioDevice(g_adev, 0);
         g_a_paused = 0;
     }
+    SDL_UnlockMutex(g_a_lock);
 }
 static void on_sigint(int s) { (void)s; g_quit = 1; }
 #include "record.h"            /* v0.5: R records the stream to MP4 */
@@ -675,6 +696,36 @@ static void net_init(void)
 #endif
 }
 
+/* Serialize writes under g_tx_m. A partial control message is also a
+ * broken TCP stream: never append another command to its remainder. */
+static void net_stream_failed(void)
+{
+    if (g_app) g_lost = 1; else g_quit = 1;
+}
+static int net_send_all(const unsigned char *msg, size_t len)
+{
+    size_t done = 0;
+    while (done < len) {
+        int n = (int)send(g_sock, (const char *)msg + done, (int)(len - done), 0);
+        if (n <= 0) { net_stream_failed(); return 0; }
+        done += (size_t)n;
+    }
+    return 1;
+}
+static void net_stream_options(sock_t s)
+{
+    const int one = 1, rcv = 1024 * 1024;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&rcv, sizeof(rcv));
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char *)&one, sizeof(one));
+#ifdef _WIN32
+    const DWORD timeout = 500;
+#else
+    const struct timeval timeout = { 0, 500000 };
+#endif
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
+}
+
 /* connect to the console's stream port; 1 = connected (g_sock) */
 static int net_connect(const char *host, int port)
 {
@@ -687,9 +738,7 @@ static int net_connect(const char *host, int port)
     sock_t s = socket(AF_INET, SOCK_STREAM, 0);
     if (s == SOCK_BAD) return 0;
     if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) { sock_close(s); return 0; }
-    const int one = 1, rcv = 8 * 1024 * 1024;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
-    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&rcv, sizeof(rcv));
+    net_stream_options(s);
     g_sock = s;
     snprintf(g_net_peer, sizeof(g_net_peer), "%s", host);
     fprintf(stderr, "network: connected to %s:%d\n", host, port);
@@ -747,6 +796,7 @@ static const char *net_peer_for_menu(void) { return g_net_peer; }
 enum { CONN_USB = 0, CONN_NET = 1 };
 static int g_conn = CONN_USB;
 static char g_last_ip[64] = "";
+static int g_pinned_peer = 0;    /* --app --net: only this address, no LAN scan */
 static char g_net_status[128] = "";    /* what the finder is doing, for the menu */
 /* Second viewer: back off only when the Switch closes us quickly with no
  * stream (refused / reset). Do NOT treat "connected, waiting for picture"
@@ -1138,14 +1188,12 @@ static void net_session_begin(void)
 {
     g_net_got_stream = 0;
     g_net_connect_ticks = SDL_GetTicks64();
-    net_clear_busy();
+    g_net_busy_until = 0;   /* preserve backoff level until a real stream arrives */
 }
 
 static void use_found(sock_t s, uint32_t ip)
 {
-    const int one = 1, rcv = 8 * 1024 * 1024;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
-    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&rcv, sizeof(rcv));
+    net_stream_options(s);
     struct in_addr ia; ia.s_addr = ip;
     inet_ntop(AF_INET, &ia, g_found_ip, sizeof(g_found_ip));
     g_found_sock = s;
@@ -1173,6 +1221,10 @@ static int finder_main(void *arg)
                     for (int t = 0; t < 40 && !g_finder_stop && !g_quit; t++) SDL_Delay(100);
                 }
             }
+        }
+        if (g_pinned_peer) {
+            for (int i = 0; i < 10 && !g_finder_stop && !g_quit; i++) SDL_Delay(100);
+            continue;
         }
         const uint32_t me = local_ip();
         if (me) {
@@ -1222,7 +1274,7 @@ static int net_try_connect(void)
         snprintf(g_net_peer, sizeof(g_net_peer), "%s", g_found_ip);
         finder_stop();
         fprintf(stderr, "network: connected to %s:%d\n", g_net_peer, NET_PORT);
-    } else if (!net_poll_beacon()) {
+    } else if (g_pinned_peer || !net_poll_beacon()) {
         return 0;
     } else {
         finder_stop();
@@ -1246,6 +1298,7 @@ static void transport_close(void)
     }
     if (g_sock != SOCK_BAD) { sock_close(g_sock); g_sock = SOCK_BAD; g_net_peer[0] = 0; }
 }
+static volatile int g_rd_stop = 0;
 static FILE *g_in = NULL;           /* --file */
 
 /* Read exactly n bytes from USB (tolerating short bulk transfers and idle
@@ -1261,37 +1314,36 @@ static int read_exact(uint8_t *dst, size_t n, int ms)
     if (g_sock != SOCK_BAD) {
         /* v0.7: the network - the same semantics as the USB reads below */
         size_t done = 0;
-        while (done < n && !g_quit) {
+        const Uint64 deadline = SDL_GetTicks64() + (Uint64)ms;
+        while (done < n && !g_quit && !g_rd_stop && !g_lost) {
+            const Uint64 now = SDL_GetTicks64();
+            if (now >= deadline) {
+                if (!done) return 0;
+                fprintf(stderr, "\nnetwork: partial packet timed out - reconnecting\n");
+                net_stream_failed();
+                return -3;
+            }
+            const int wait = (int)SDL_min(deadline - now, 100u);
             fd_set rs;
             FD_ZERO(&rs);
             FD_SET(g_sock, &rs);
-            struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+            struct timeval tv = { wait / 1000, (wait % 1000) * 1000 };
             const int r = select((int)g_sock + 1, &rs, NULL, NULL, &tv);
-            if (r == 0) {
-                /* TCP is a byte stream: abandoning a partial header or payload
-                 * loses framing. Reopen the session instead of interpreting
-                 * the remaining bytes as a new packet. */
-                if (done == 0) return 0;
-                fprintf(stderr, "\nnetwork: partial packet timed out - reconnecting\n");
-                if (g_app) g_lost = 1; else g_quit = 1;
-                return -3;
-            }
-            if (r < 0) { if (g_app) g_lost = 1; else g_quit = 1; return -3; }
+            if (r == 0) continue;
+            if (r < 0) { net_stream_failed(); return -3; }
             const int got = (int)recv(g_sock, (char *)dst + done, (int)((n - done) > 0x40000 ? 0x40000 : (n - done)), 0);
             if (got <= 0) {
-                /* the console closed it (the viewer went back to the menu,
-                 * the console slept or rebooted) - as a cable pulled out */
                 fprintf(stderr, "\nnetwork: the connection closed\n");
-                if (g_app) g_lost = 1; else g_quit = 1;
+                net_stream_failed();
                 return -3;
             }
             done += (size_t)got;
         }
-        return g_quit ? -1 : (int)done;
+        return done == n ? (int)done : -1;
     }
     size_t done = 0;
     static int errs = 0;                /* v0.7.23: failed reads in a row */
-    while (done < n && !g_quit) {
+    while (done < n && !g_quit && !g_rd_stop) {
         int got = 0;
         int chunk = (int)((n - done) > 0x40000 ? 0x40000 : (n - done));
         int rc = libusb_bulk_transfer(g_usb, SFT_EP_IN, dst + done, chunk, &got, ms);
@@ -1314,7 +1366,17 @@ static int read_exact(uint8_t *dst, size_t n, int ms)
         SDL_Delay(5);
         return -1;
     }
-    return g_quit ? -1 : (int)done;
+    return done == n ? (int)done : -1;
+}
+
+static int read_payload(uint8_t *dst, uint32_t n)
+{
+    if (read_exact(dst, n, 5000) == (int)n) return 1;
+    if (g_sock != SOCK_BAD && !g_rd_stop && !g_quit && !g_lost) {
+        fprintf(stderr, "\nnetwork: missing packet payload - reconnecting\n");
+        net_stream_failed();
+    }
+    return 0;
 }
 
 /* ---- v0.2: the USB reader thread ------------------------------------------
@@ -1326,12 +1388,17 @@ static int read_exact(uint8_t *dst, size_t n, int ms)
  * nothing but read packets into this queue, so the cable is always drained;
  * the main thread decodes every packet and draws only the newest frame. */
 #define QN 8
-typedef struct { sft_hdr_t hdr; uint8_t *data; size_t cap; Uint64 t_hdr; } pkt_t;
+typedef struct { sft_hdr_t hdr; uint8_t *data; size_t cap; Uint64 t_hdr, t_ready; } pkt_t;
+static SDL_atomic_t g_rx_us, g_queue_us, g_stage_count;
+static int stage_us(Uint64 start, Uint64 end)
+{
+    double us = (double)(end - start) * 1000000.0 / SDL_GetPerformanceFrequency();
+    return (int)SDL_min(us, 10000000.0);
+}
 static pkt_t g_q[QN];
 static int g_qh = 0, g_qn = 0, g_qmax = 0;
 static SDL_mutex *g_qm = NULL;
 static SDL_cond *g_q_put = NULL, *g_q_get = NULL;
-static volatile int g_rd_stop = 0;
 static SDL_Thread *g_rd = NULL;
 
 /* v0.7.10: the console's reason for sending no picture (a status packet after
@@ -1405,7 +1472,7 @@ static void key_send_pending(void)
     static const unsigned char msg_nocrop_free[12] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'U' };
     const unsigned char *msg = rec_active() ? (g_rec_one_file ? msg_nocrop : msg_nocrop_free) : msg_crop;
     SDL_LockMutex(g_tx_m);
-    if (g_sock != SOCK_BAD) { send(g_sock, (const char *)msg, sizeof(msg_crop), 0); }
+    if (g_sock != SOCK_BAD) { net_send_all(msg, sizeof(msg_crop)); }
     else if (g_usb) {
         /* v0.7.18: the console takes a request only while a buffer of its own
          * waits for it - between two, the 20 ms run out and the request was
@@ -1462,16 +1529,30 @@ static int reader_main(void *arg)
          * have held a frame, and live USB spaces keyframes 4 s apart
          * (usb_keyframe_interval) - the picture would stay broken till then */
         static int resynced = 0;
-        if (hdr.magic != SFT_MAGIC) { fprintf(stderr, "bad magic 0x%08x, resyncing\n", hdr.magic); resynced = 1; continue; }
+        if (hdr.magic != SFT_MAGIC) {
+            fprintf(stderr, "bad magic 0x%08x, resyncing\n", hdr.magic);
+            if (g_sock != SOCK_BAD) { net_stream_failed(); break; }
+            resynced = 1; continue;
+        }
         if (resynced) { resynced = 0; key_request(); }
         /* v0.7.20: pictures, hellos and status say whether to send the controller */
         if (!(hdr.flags & SFT_FLAG_AUDIO) || (hdr.flags & SFT_FLAG_STATUS))
             SDL_AtomicSet(&g_console_takes_pad, (hdr.flags & SFT_FLAG_INPUT) != 0);
-        if (hdr.length == 0 || hdr.length > 64u*1024*1024) continue;
+        if (hdr.length == 0) continue;       /* hello */
+        if (hdr.length > 64u*1024*1024) {
+            if (g_sock != SOCK_BAD) { net_stream_failed(); break; }
+            continue;
+        }
         if (hdr.flags & SFT_FLAG_AUDIO) {
             static uint8_t abuf[64 * 1024];
-            if (hdr.length > sizeof(abuf)) { static uint8_t sink[4096]; for (uint32_t k = 0; k < hdr.length; k += sizeof(sink)) read_exact(sink, (hdr.length - k) < sizeof(sink) ? (hdr.length - k) : sizeof(sink), 5000); continue; }
-            if (read_exact(abuf, hdr.length, 5000) != (int)hdr.length) continue;
+            if (hdr.length > sizeof(abuf)) {
+                if (g_sock != SOCK_BAD) { net_stream_failed(); break; }
+                static uint8_t sink[4096];
+                for (uint32_t k = 0; k < hdr.length; k += sizeof(sink))
+                    if (!read_payload(sink, SDL_min(hdr.length - k, (uint32_t)sizeof(sink)))) break;
+                continue;
+            }
+            if (!read_payload(abuf, hdr.length)) continue;
             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
             if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
             audio_packet(abuf, hdr.length, hdr.width, hdr.height);
@@ -1489,13 +1570,14 @@ static int reader_main(void *arg)
         if (hdr.length > p->cap) {
             /* libavcodec wants readable padding past the end of a packet */
             uint8_t *d = realloc(p->data, (size_t)hdr.length + 64);
-            if (!d) break;
+            if (!d) { fprintf(stderr, "reader: out of memory\n"); net_stream_failed(); break; }
             p->data = d; p->cap = hdr.length;
         }
-        if (read_exact(p->data, hdr.length, 5000) != (int)hdr.length) continue;
+        if (!read_payload(p->data, hdr.length)) continue;
         memset(p->data + hdr.length, 0, 64);
         p->hdr = hdr;
         p->t_hdr = t;
+        p->t_ready = SDL_GetPerformanceCounter();
         SDL_LockMutex(g_qm);
         g_qn++;
         if (g_qn > g_qmax) g_qmax = g_qn;
@@ -1509,27 +1591,30 @@ static void reader_start(void)
 {
     if (!g_qm) { g_qm = SDL_CreateMutex(); g_q_put = SDL_CreateCond(); g_q_get = SDL_CreateCond(); }
     if (!g_tx_m) g_tx_m = SDL_CreateMutex();
-    g_qh = g_qn = 0;
+    SDL_LockMutex(g_qm); g_qh = g_qn = 0; SDL_UnlockMutex(g_qm);
     g_rd_stop = 0;
     SDL_AtomicSet(&g_console_takes_pad, 0);
     key_request();                     /* v0.7.13: tells the console this viewer can ask */
     g_rd = SDL_CreateThread(reader_main, "usb-reader", NULL);
+    if (!g_rd) { fprintf(stderr, "reader: %s\n", SDL_GetError()); g_quit = 1; return; }
     pad_start();                       /* v0.7.20 */
 }
 
 static void reader_stop(void)
 {
     if (!g_rd) return;
-    pad_stop();                        /* v0.7.20: before the connection closes */
     g_rd_stop = 1;
+    pad_stop();                        /* before the connection closes */
     SDL_LockMutex(g_qm); SDL_CondSignal(g_q_put); SDL_UnlockMutex(g_qm);
     SDL_WaitThread(g_rd, NULL);
     g_rd = NULL;
-    g_qh = g_qn = 0;
+    SDL_LockMutex(g_qm); g_qh = g_qn = 0; SDL_UnlockMutex(g_qm);
+    audio_reset();
+    SDL_AtomicSet(&g_console_takes_pad, 0);
 }
 
 /* the oldest queued packet, copied out (waits up to ms); *left = still queued */
-static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_hdr, int ms, int *left)
+static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_hdr, int ms, int *left, Uint64 *t_ready)
 {
     SDL_LockMutex(g_qm);
     if (g_qn == 0) SDL_CondWaitTimeout(g_q_get, g_qm, (Uint32)ms);
@@ -1547,6 +1632,7 @@ static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_
     }
     *hdr = p->hdr;
     *t_hdr = p->t_hdr;
+    if (t_ready) *t_ready = p->t_ready;
     g_qh = (g_qh + 1) % QN;
     g_qn--;
     *left = g_qn;
@@ -1601,6 +1687,7 @@ static enum AVPixelFormat h264_get_format(AVCodecContext *c, const enum AVPixelF
         if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
             fprintf(stderr, "decode: %s refused this stream - software\n", d->hwname ? d->hwname : "GPU");
             d->hwfmt = AV_PIX_FMT_NONE;
+            d->hwname = NULL;
             return *p;
         }
     }
@@ -1620,16 +1707,22 @@ static int h264_open(h264_t *d, int low_latency, int threads, int hw)
     d->hwfmt = AV_PIX_FMT_NONE;
     d->hwname = NULL;
     for (size_t k = 0; hw && k < sizeof(h264_hw_order) / sizeof(h264_hw_order[0]) && d->hwfmt == AV_PIX_FMT_NONE; k++) {
+        size_t idx = k;
+#if defined(__linux__)
+        const char *profile = getenv("SFT_PREFER_VAAPI");
+        if (profile && !strcmp(profile, "1")) idx = 1 - k;
+#endif
+        const enum AVHWDeviceType type = h264_hw_order[idx];
 #ifdef SFT_VA_SHIM
-        if (h264_hw_order[k] == AV_HWDEVICE_TYPE_VAAPI && !sft_va_load()) continue;
+        if (type == AV_HWDEVICE_TYPE_VAAPI && !sft_va_load()) continue;
 #endif
         for (int i = 0;; i++) {
             const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
             if (!cfg) break;
-            if (cfg->device_type != h264_hw_order[k] || !(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
-            if (av_hwdevice_ctx_create(&d->hwdev, h264_hw_order[k], NULL, NULL, 0) == 0) {
+            if (cfg->device_type != type || !(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
+            if (av_hwdevice_ctx_create(&d->hwdev, type, NULL, NULL, 0) == 0) {
                 d->hwfmt = cfg->pix_fmt;
-                d->hwname = av_hwdevice_get_type_name(h264_hw_order[k]);
+                d->hwname = av_hwdevice_get_type_name(type);
                 d->c->hw_device_ctx = av_buffer_ref(d->hwdev);
                 d->c->opaque = d;
                 d->c->get_format = h264_get_format;
@@ -1682,6 +1775,7 @@ static int h264_open(h264_t *d, int low_latency, int threads, int hw)
 /* one access unit in, at most one frame out (1 = frame in d->frm) */
 static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
 {
+    if (!d->c || !avcodec_is_open(d->c) || !d->pkt) return AVERROR(EINVAL);
     d->pkt->data = buf;
     d->pkt->size = len;
     d->pkt->pts = pts;   /* the console's frame number, to pair output with arrival */
@@ -1758,6 +1852,11 @@ static void ren_swap(SDL_Window **winp, SDL_Renderer **renp, SDL_Texture **texp)
     g_ui_pin = NULL; g_ui_pin_ren = NULL;
     if (g_ui_pad) SDL_DestroyTexture(g_ui_pad);
     g_ui_pad = NULL; g_ui_pad_ren = NULL;
+#ifdef SFT_ZEROCOPY
+    g_zc_ready = 0;
+    if (zc.tex[0] && up_glDeleteTextures) up_glDeleteTextures(2, zc.tex);
+    memset(&zc, 0, sizeof(zc));
+#endif
     up_reset();
     SDL_DestroyRenderer(*renp);
     *renp = NULL;
@@ -2300,8 +2399,10 @@ static void act_render_scale(void)
 
 static void act_mute(int mute)
 {
+    SDL_LockMutex(g_a_lock);
     g_mute = mute;
-    if (g_adev) { SDL_ClearQueuedAudio(g_adev); SDL_PauseAudioDevice(g_adev, 1); g_a_paused = 1; }
+    if (g_adev) { SDL_PauseAudioDevice(g_adev, 1); SDL_ClearQueuedAudio(g_adev); g_a_paused = 1; }
+    SDL_UnlockMutex(g_a_lock);
     fprintf(stderr, "\naudio %s\n", g_mute ? "muted" : "on");
 }
 
@@ -2486,6 +2587,7 @@ static void try_pending_connect(void)
         return;
     }
     finder_stop();
+    if (g_pinned_peer) snprintf(g_last_ip, sizeof(g_last_ip), "%s", g_connect_ip);
     /* Short timeout: UI already showed Connecting...; avoid a multi-second freeze. */
     const uint32_t ip = (uint32_t)ia.s_addr;
     sock_t sk = connect_any(&ip, 1, NET_PORT, 800, &w);
@@ -2907,6 +3009,10 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
             menu_draw(ren); SDL_Delay(50); continue;
         }
         finder_stop();                     /* USB only */
+        if (!ctx) {
+            SDL_SetWindowTitle(win, "Switch Frame Tap - USB unavailable; select Network");
+            menu_draw(ren); SDL_Delay(50); continue;
+        }
         if (tick % 5 != 0) { menu_draw(ren); SDL_Delay(50); continue; }
         libusb_device_handle *h = libusb_open_device_with_vid_pid(ctx, SFT_VID, SFT_PID);
         if (h) {
@@ -2996,7 +3102,7 @@ static float g_kb_pts[256], g_dec_pts[256];   /* v0.7.2 overlay: its size, its d
 static unsigned char g_key_pts[256];          /* and whether it was a keyframe */
 
 /* counters the decoder writes and the display loop reads (benign races) */
-static volatile long s_packets = 0, s_decoded = 0, s_undecoded = 0, s_lost = 0, s_keyframes = 0, s_sessions = 1;
+static volatile long s_packets = 0, s_decoded = 0, s_undecoded = 0, s_lost = 0, s_keyframes = 0, s_sessions = 1, s_stale_encoded = 0;
 static volatile double s_bytes = 0, s_dec_ms = 0, s_dec_max = 0;
 static int g_dec_low = 1, g_dec_fallback = 0;   /* v0.7.11: one decode thread, and whether it fell back */
 static char g_dec_name[48] = "";                /* v0.7.11: "GPU (d3d11va)" and the like, for g_dec_mode */
@@ -3009,10 +3115,14 @@ static int decoder_main(void *arg)
     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);   /* perf: decode is on the critical path of every frame */
     uint8_t *payload = NULL; size_t cap = 0;
     uint32_t last_kind = 0; int have_kind = 0;
+    long fb_n = 0; double fb_ms = 0; int hw_err = 0, saw_key = 0, wait_key = 0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
     while (!g_quit && !g_dec_stop) {
-        sft_hdr_t hdr; Uint64 t_hdr = 0; int left = 0;
-        if (!reader_pop(&hdr, &payload, &cap, &t_hdr, 50, &left)) continue;
+        sft_hdr_t hdr; Uint64 t_hdr = 0, ready = 0; int left = 0;
+        if (!reader_pop(&hdr, &payload, &cap, &t_hdr, 50, &left, &ready)) continue;
+        SDL_AtomicAdd(&g_rx_us, stage_us(t_hdr, ready));
+        SDL_AtomicAdd(&g_queue_us, stage_us(ready, SDL_GetPerformanceCounter()));
+        SDL_AtomicAdd(&g_stage_count, 1);
         s_packets++;
         s_bytes += hdr.length;
         if (a->rec) { fwrite(&hdr, 1, sizeof(hdr), a->rec); fwrite(payload, 1, hdr.length, a->rec); }
@@ -3022,7 +3132,27 @@ static int decoder_main(void *arg)
         last_kind = hdr.kind; have_kind = 1;
         if (a->es) fwrite(payload, 1, hdr.length, a->es);
         rec_video(&hdr, payload, t_hdr);
-        if (hdr.flags & SFT_FLAG_KEY) s_keyframes++;
+        if (hdr.flags & SFT_FLAG_KEY) { s_keyframes++; saw_key = 1; }
+        /* Do not drop an arbitrary P frame and keep decoding dependants.
+         * For a backed-up live network stream, resume only at a fresh IDR.
+         * Keep recording/replay and pre-keyframe-protocol peers unchanged. */
+        const int late = left >= 4 && stage_us(t_hdr, SDL_GetPerformanceCounter()) > 250000;
+        if (g_app && g_sock != SOCK_BAD && saw_key && !rec_active() && !a->rec && !a->es) {
+            if (late && !wait_key) {
+                wait_key = 1;
+                if (a->dec->c) avcodec_flush_buffers(a->dec->c);
+                key_request();
+                fprintf(stderr, "\nnetwork: stale decode queue, waiting for a fresh keyframe\n");
+            }
+        }
+        if (wait_key) {
+            if (!(hdr.flags & SFT_FLAG_KEY) || late) {
+                ++s_stale_encoded;
+                if (hdr.flags & SFT_FLAG_KEY) key_request();
+                continue;
+            }
+            wait_key = 0;
+        }
         g_t_rx[hdr.kind & 255] = t_hdr;
         g_age_ms[hdr.kind & 255] = (hdr.stride != 0 && hdr.stride < 10000000u) ? hdr.stride / 1000.0 : -1.0;
         g_crop_wh[hdr.kind & 255] = (hdr.flags & SFT_FLAG_CROP) ? hdr.block_h_log2 : 0;
@@ -3049,7 +3179,6 @@ static int decoder_main(void *arg)
         /* v0.7.11: one decode thread by default; if this PC cannot keep up
          * (over 12 ms a frame for 120 frames), two frame threads, once */
         {
-            static long fb_n = 0; static double fb_ms = 0;
             if (g_dec_low && !g_dec_fallback && !a->dec->hwname) {
                 fb_ms += dm;
                 if (++fb_n >= 120) {
@@ -3067,7 +3196,6 @@ static int decoder_main(void *arg)
         /* v0.7.11: the GPU decoder keeps failing (a driver that took the
          * stream but gives nothing back): the software decoder, for good */
         {
-            static int hw_err = 0;
             if (a->dec->hwname && got < 0 && ++hw_err >= 30) {
                 fprintf(stderr, "\ndecode: %s failed %d frames in a row - software from now on\n", a->dec->hwname, hw_err);
                 h264_close(a->dec);
@@ -3167,6 +3295,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     dec_args_t da = { &dec, rec, es };
     g_dec_stop = 0;
     SDL_Thread *dth = SDL_CreateThread(decoder_main, "decoder", &da);
+    if (!dth) { fprintf(stderr, "decoder: %s\n", SDL_GetError()); g_quit = 1; }
 
     SDL_Texture *tex = NULL;
     AVFrame *show = av_frame_alloc();
@@ -3175,6 +3304,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     const Uint64 freq = SDL_GetPerformanceFrequency();
     const Uint64 t_start = SDL_GetPerformanceCounter();
     Uint64 t_prev_show = 0, t_win = t_start, t_menu = 0;
+    double pacing_lat[128]; int pacing_n = 0, pacing_i = 0;
     long shown = 0, skipped = 0, stale = 0;
     double lat_sum = 0, lat_max = 0, age_sum = 0, age_max = 0; long lat_n = 0, age_n = 0;
     /* this second's window */
@@ -3195,6 +3325,9 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             ren_swap(&win, &ren, &tex);
             W = H = 0;
             if (g_quit) break;
+#ifdef SFT_ZEROCOPY
+            g_zc_ready = zc_probe(ren);
+#endif
             if (g_menu) menu_draw(ren);
         }
         if (g_run_secs > 0 && (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq >= g_run_secs) break;
@@ -3202,6 +3335,17 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             /* the Switch left the bus (rebooted, cable out) */
             const int never_streamed = (g_conn == CONN_NET && !g_net_got_stream);
             reader_stop();
+            g_dec_stop = 1;
+            SDL_WaitThread(dth, NULL);
+            dth = NULL;
+            SDL_LockMutex(g_fm);
+            for (int i = 0; i < FQ; i++) av_frame_unref(g_fq[i]);
+            g_fh = g_fn = 0;
+            SDL_UnlockMutex(g_fm);
+            av_frame_unref(show);
+            if (dec.c) avcodec_flush_buffers(dec.c);
+            t_prev_show = 0;
+            pacing_n = pacing_i = 0;
             transport_close();
             fprintf(stderr, "\nthe Switch disconnected%s\n", app ? " - waiting for it" : "");
             if (!app) break;
@@ -3210,6 +3354,10 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             g_menu = 1;
             if (!app_wait_device(ctx, win, ren, tex)) break;
             g_lost = 0;
+            ++s_sessions;
+            g_dec_stop = 0;
+            dth = SDL_CreateThread(decoder_main, "decoder", &da);
+            if (!dth) { g_quit = 1; break; }
             reader_start();
             continue;
         }
@@ -3256,18 +3404,16 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          * age of it) plus a delay most frames make (the 95th percentile of
          * the last ~2 s) - the game's own rhythm, a little later. */
         if (g_pacing && g_age_ms[show->pts & 255] >= 0) {
-            static double lat[128];
-            static int lat_n = 0, lat_i = 0;
             const int k = (int)(show->pts & 255);
             const double now_s = (double)SDL_GetPerformanceCounter() / (double)freq;
             const double pres = (double)g_t_rx[k] / (double)freq - g_age_ms[k] / 1000.0;
             const double l = now_s - pres;
             if (l > 0.0 && l < 0.5) {
-                lat[lat_i] = l; lat_i = (lat_i + 1) % 128; if (lat_n < 128) lat_n++;
+                pacing_lat[pacing_i] = l; pacing_i = (pacing_i + 1) % 128; if (pacing_n < 128) pacing_n++;
                 double sorted[128];
-                memcpy(sorted, lat, sizeof(double) * (size_t)lat_n);
-                for (int i = 1; i < lat_n; i++) { const double v = sorted[i]; int j = i - 1; while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = v; }
-                const double d = sorted[(lat_n * 95) / 100 < lat_n ? (lat_n * 95) / 100 : lat_n - 1];
+                memcpy(sorted, pacing_lat, sizeof(double) * (size_t)pacing_n);
+                for (int i = 1; i < pacing_n; i++) { const double v = sorted[i]; int j = i - 1; while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = v; }
+                const double d = sorted[(pacing_n * 95) / 100 < pacing_n ? (pacing_n * 95) / 100 : pacing_n - 1];
                 const double wait = pres + d - now_s;
                 if (wait > 0.001 && wait < 0.1) SDL_Delay((Uint32)(wait * 1000.0));
             }
@@ -3400,6 +3546,12 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                         w_lat_n ? w_lat / w_lat_n : 0.0, w_age_n ? w_age / w_age_n : 0.0,
                         dms, s_dec_max, w_shown ? w_draw / w_shown : 0.0, w_gap, w_qmax_seen,
                         a_kbs, a_q, (long)g_a_underruns, (long)g_a_resyncs, g_mute ? " (muted)" : "");
+                const int stages = SDL_AtomicSet(&g_stage_count, 0);
+                const int rx_us = SDL_AtomicSet(&g_rx_us, 0);
+                const int queue_us = SDL_AtomicSet(&g_queue_us, 0);
+                if (stages > 0)
+                    fprintf(stderr, "stages: header-to-ready %.2f ms | ready-to-decode %.2f ms | samples %d\n",
+                            rx_us / (1000.0 * stages), queue_us / (1000.0 * stages), stages);
                 {
                     hud_sec hs = { 0 };
                     hs.fps = w_shown / secs; hs.dec_fps = dec / secs; hs.mbps = mbps;
@@ -3440,11 +3592,12 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
 
     reader_stop();
     g_dec_stop = 1;
-    SDL_WaitThread(dth, NULL);
+    if (dth) SDL_WaitThread(dth, NULL);
     rec_join();                               /* v0.5: finish and close a recording */
     const double secs = (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq;
     fprintf(stderr, "\n%ld packets, %ld decoded, %ld shown, %ld skipped (latency cap), %ld not decoded, %ld lost, %.1f MB in %.0f s\n",
             (long)s_packets, (long)s_decoded, shown, skipped, (long)s_undecoded, (long)s_lost, s_bytes / 1e6, secs);
+    if (s_stale_encoded) fprintf(stderr, "%ld obsolete encoded frames skipped until keyframe\n", (long)s_stale_encoded);
     if (stale) fprintf(stderr, "%ld re-sent frames not shown (the game was not on screen)\n", stale);
     if (s_keyframes) fprintf(stderr, "%ld keyframes (IDR)\n", (long)s_keyframes);
     if (lat_n) fprintf(stderr, "PC latency (header arrival -> on screen): avg %.1f ms, max %.1f ms\n", lat_sum / lat_n, lat_max);
@@ -3621,6 +3774,7 @@ int main(int argc, char **argv)
     SDL_SetHint(SDL_HINT_TIMER_RESOLUTION, "1");
 #endif
     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);   /* the display loop (main thread) */
+    g_a_lock = SDL_CreateMutex();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--swap")) swap_rb = 1;
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atoi(argv[++i]);
@@ -3732,11 +3886,25 @@ int main(int argc, char **argv)
     SDL_Window *win = NULL; SDL_Renderer *ren = NULL; SDL_Texture *tex = NULL;
     if (g_app && !file) {
         headless = 0;
+        if (net_host) {
+            struct in_addr addr;
+            if (inet_pton(AF_INET, net_host, &addr) != 1) {
+                fprintf(stderr, "network: --net requires an IPv4 address\n");
+                return 2;
+            }
+            g_conn = CONN_NET;
+            g_pinned_peer = 1;
+            snprintf(g_last_ip, sizeof(g_last_ip), "%s", net_host);
+        }
         /* a double-clicked program has no console: say it in a box */
         if (libusb_init(&ctx) != 0) {
+            ctx = NULL;
             fprintf(stderr, "libusb_init failed\n");
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Switch Frame Tap", "USB support could not be started (libusb_init failed).", NULL);
-            return 1;
+            if (g_conn != CONN_NET) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Switch Frame Tap", "USB support could not be started (libusb_init failed).", NULL);
+                return 1;
+            }
+            fprintf(stderr, "network: continuing without USB support\n");
         }
         if (video_init() != 0) {
             fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -3777,6 +3945,9 @@ int main(int argc, char **argv)
             window_geom_apply(win);
             SDL_PumpEvents();
             window_geom_apply(win);          /* second pass after first layout */
+            const char *fs = getenv("SFT_FULLSCREEN");
+            if (fs && !strcmp(fs, "1") && !dock_active())
+                SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
             if (dock_active()) {             /* dock mode: off screen until the Switch is plugged in */
                 SDL_HideWindow(win);         /* (a saved maximized window was just shown by the line above) */
                 g_dock_shown = 0;
@@ -3791,7 +3962,7 @@ int main(int argc, char **argv)
         net_init();
         watchdog_start();
         menu_draw(ren);
-        if (!app_wait_device(ctx, win, ren, NULL)) { watchdog_stop(); SDL_Quit(); libusb_exit(ctx); return 0; }
+        if (!app_wait_device(ctx, win, ren, NULL)) { watchdog_stop(); SDL_Quit(); if (ctx) libusb_exit(ctx); return 0; }
     } else if (net_host) {
         /* v0.7: straight to a console on the network (tests; or a network
          * where broadcasts do not arrive) */
@@ -3912,7 +4083,7 @@ int main(int argc, char **argv)
             memset(payload + hdr.length, 0, 64);
             if (g_mp4) t_hdr = t_synth;
             if (hdr.flags & SFT_FLAG_AUDIO) { rec_audio(payload, hdr.length, hdr.width, hdr.height, t_hdr); continue; }   /* v0.3: sound is the live pipeline's */
-        } else if (!reader_pop(&hdr, &payload, &cap, &t_hdr, g_app ? 50 : 200, &left)) {
+        } else if (!reader_pop(&hdr, &payload, &cap, &t_hdr, g_app ? 50 : 200, &left, NULL)) {
             continue;
         }
         packets++;

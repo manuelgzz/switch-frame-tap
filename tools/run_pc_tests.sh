@@ -26,6 +26,8 @@ trap 'rm -rf "$tmp"' EXIT
 echo "switch-frame-tap PC-side checks"
 run "concurrent audout PCM mixing, bounds and sample clock" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audio_mix_test.cpp -o $tmp/audio_mix_test && $tmp/audio_mix_test"
+run "network QP hysteresis and recovery bounds" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/rate_test.cpp -o $tmp/rate_test && $tmp/rate_test"
 run "arm-file parser (whole tokens, numbers)" \
     bash -c "g++ -std=c++20 -Itier4/applet-mitm/source tier4/applet-mitm/test/armfile_test.cpp -o $tmp/armfile_test && $tmp/armfile_test"
 run "audout sample allocation bounds; unused descriptor fields" \
@@ -64,6 +66,7 @@ run "raw-view builds (with H.264)" bash -c "make -s -B -C tools/raw-recv raw-vie
 run "zero-copy VAAPI -> OpenGL builds (and off with ZEROCOPY=0); SFT_GUI_TESTS=1: same colours" bash tools/test/zerocopy_test.sh
 run "stream end to end: console packets -> raw-view -> H.264" python3 tools/sft_stream_test.py
 run "recording: console H.264 + audio -> MP4 (every frame decodes, AAC at 440 Hz)" bash tools/raw-recv/mp4_record_test.sh
+run "TCP reconnect: partial header and missing body" python3 tools/raw-recv/reconnect_test.py
 run "controller: raw-view -> a fake console (virtual controller, keepalive, only when asked; v0.7.20)" python3 tools/raw-recv/pad_test.py
 run "sft_tool: stats, gaps, decode check, head, drift test, artifact detector" python3 tools/sft_tool.py selftest
 run "nvrec: Run E's grc scan decodes as committed" \

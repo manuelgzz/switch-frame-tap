@@ -485,7 +485,7 @@ static int pad_send_now(const unsigned char *msg)
 {
     int ok = 0;
     SDL_LockMutex(g_tx_m);
-    if (g_sock != SOCK_BAD) ok = send(g_sock, (const char *)msg, 32, 0) == 32;
+    if (g_sock != SOCK_BAD) ok = net_send_all(msg, 32);
     else if (g_usb) {
         int n = 0;
         ok = libusb_bulk_transfer(g_usb, SFT_EP_OUT, (unsigned char *)msg, 32, &n, 50) == 0 && n == 32;
@@ -516,6 +516,10 @@ static int pad_main(void *arg)
         if (pad_send_now(msg)) attached = on;
         SDL_AtomicSet(&g_pad_live, attached);
     }
+    if (attached && !g_lost && SDL_AtomicGet(&g_console_takes_pad)) {
+        const unsigned char detach[32] = { 'S', 'F', 'T', 'I' };
+        pad_send_now(detach);
+    }
     SDL_AtomicSet(&g_pad_live, 0);
     return 0;
 }
@@ -525,7 +529,11 @@ static void pad_start(void)
     if (!g_pad_m || g_pad_th) return;
     g_pad_stop = 0;
     SDL_LockMutex(g_pad_m);
-    g_pad_dirty = 1;                       /* the current state, first thing */
+    /* Never replay the previous session's held buttons before the main loop
+     * polls the controller again. */
+    memset(g_pad_msg, 0, sizeof(g_pad_msg));
+    memcpy(g_pad_msg, "SFTI", 4);
+    g_pad_dirty = 1;
     SDL_UnlockMutex(g_pad_m);
     g_pad_th = SDL_CreateThread(pad_main, "pad-sender", NULL);
 }
