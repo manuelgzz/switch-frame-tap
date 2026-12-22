@@ -41,7 +41,9 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
       - name: Identify source
-        run: git rev-parse HEAD | tee source-sha.txt
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse HEAD | tee source-sha.txt
       - name: Libraries' sources
         run: |
           mkdir -p ref
@@ -70,7 +72,7 @@ jobs:
 
   switch:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -101,7 +103,7 @@ jobs:
         run: |
           # Run the original release packager, stopping after the Switch zip.
           # This avoids building its unrelated Linux and Windows viewers.
-          sed '/^# the Linux viewer /,$d' tools/make_release.sh > tools/make_switch_comparison.sh
+          sed -e '/^# the Linux viewer /,$d' -e 's| >/dev/null$||' tools/make_release.sh > tools/make_switch_comparison.sh
           MAKEFLAGS=-j4 bash tools/make_switch_comparison.sh 0.7.26
           unzip -t dist/switch-frame-tap-0.7.26-switch.zip
           unzip -l dist/switch-frame-tap-0.7.26-switch.zip | grep -F 'switch/switch-frame-tap/switch-frame-tap.nro'
