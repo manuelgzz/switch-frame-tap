@@ -97,14 +97,24 @@ jobs:
           git -C ref/Atmosphere rev-parse HEAD | tee atmosphere-sha.txt
           git clone https://github.com/WerWolv/libtesla.git ref/libtesla
           git -C ref/libtesla checkout f766e9b607a05e9756843cbd62b3bfb98be1646c
-          docker pull devkitpro/devkita64:latest
-          docker image inspect devkitpro/devkita64:latest --format '{{index .RepoDigests 0}}' | tee devkitpro-image.txt
+          # Atmosphere 1.12.2 and this project's release script expect the newer
+          # libnx API (FsStorageForBatchRead). Pin the documented revision.
+          LIBNX_REV=b156b4774fb2df7b93402169509266da7547fc4c
+          printf '%s\n' "$LIBNX_REV" > libnx-sha.txt
+          mkdir -p "$RUNNER_TEMP/sft-toolchain"
+          docker build --build-arg LIBNX_REV="$LIBNX_REV" -t sft-devkitpro:1.12.2 -f - "$RUNNER_TEMP/sft-toolchain" <<'DOCKERFILE'
+          FROM devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
+          ARG LIBNX_REV
+          RUN git init /tmp/libnx && git -C /tmp/libnx fetch --depth 1 https://github.com/switchbrew/libnx.git "$LIBNX_REV" && git -C /tmp/libnx checkout --detach FETCH_HEAD && make -C /tmp/libnx/nx -j4 install && rm -rf /tmp/libnx
+          RUN git config --system --add safe.directory /ams && git config --system --add safe.directory /w
+          DOCKERFILE
+          docker image inspect sft-devkitpro:1.12.2 --format '{{.Id}}' | tee devkitpro-image.txt
       - name: Build Switch NRO, overlay, sysmodule and donor
         run: |
           # Run the original release packager, stopping after the Switch zip.
           # This avoids building its unrelated Linux and Windows viewers.
-          sed -e '/^# the Linux viewer /,$d' -e 's| >/dev/null$||' tools/make_release.sh > tools/make_switch_comparison.sh
-          MAKEFLAGS=-j4 bash tools/make_switch_comparison.sh 0.7.26
+          sed -e '/^# the Linux viewer /,$d' -e 's| >/dev/null$||' -e 's|^IMG=devkitpro/devkita64:latest$|IMG=sft-devkitpro:1.12.2|' tools/make_release.sh > tools/make_switch_comparison.sh
+          DKP_IMG=sft-devkitpro:1.12.2 MAKEFLAGS=-j4 bash tools/make_switch_comparison.sh 0.7.26
           unzip -t dist/switch-frame-tap-0.7.26-switch.zip
           unzip -l dist/switch-frame-tap-0.7.26-switch.zip | grep -F 'switch/switch-frame-tap/switch-frame-tap.nro'
           unzip -l dist/switch-frame-tap-0.7.26-switch.zip | grep -F 'atmosphere/contents/0100000000000C20/exefs.nsp'
@@ -115,5 +125,6 @@ jobs:
             dist/switch-frame-tap-0.7.26-switch.zip
             source-sha.txt
             atmosphere-sha.txt
+            libnx-sha.txt
             devkitpro-image.txt
           if-no-files-found: error
